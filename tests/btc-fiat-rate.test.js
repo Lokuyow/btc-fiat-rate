@@ -2,7 +2,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
-import { BtcRateError, coingecko, coinlore, createRateClient, defaultSources, fetchBtcRates, mempoolSpace } from "../btc-rate.js";
+import { BtcRateError, coingecko, coinlore, createRateClient, defaultSources, fetchBtcRates, mempoolSpace } from "../btc-fiat-rate.js";
 
 const NOW = Date.parse("2026-12-22T05:10:00Z");
 const MINUTE = 60_000;
@@ -320,7 +320,7 @@ describe("保存つきのクライアント", () => {
   test("保存した値が正の数でなければ、表示せずに取り直す", async () => {
     for (const jpy of [null, "7250000", 0, -5, {}]) {
       const saved = { rates: { usd: 44_800, jpy }, missing: [], updatedAt: NOW, fetchedAt: NOW, stale: false, sourceId: "mempool" };
-      const storage = memoryStorage({ btcRate: JSON.stringify(saved) });
+      const storage = memoryStorage({ btcFiatRate: JSON.stringify(saved) });
       const { client, net } = setup({ [MEMPOOL]: mempoolBody({ JPY: 7_250_000 }) }, { storage });
       const result = await client.getRates(["jpy"]);
       assert.equal(result.status, "live");
@@ -331,7 +331,7 @@ describe("保存つきのクライアント", () => {
 
   test("壊れた保存データや、保存できない環境でも動く", async () => {
     const throwing = { getItem() { throw new Error("denied"); }, setItem() { throw new Error("denied"); }, removeItem() { throw new Error("denied"); } };
-    for (const storage of [null, throwing, memoryStorage({ btcRate: "[1,2" }), memoryStorage({ btcRate: "null" })]) {
+    for (const storage of [null, throwing, memoryStorage({ btcFiatRate: "[1,2" }), memoryStorage({ btcFiatRate: "null" })]) {
       const { client, net } = setup({ [MEMPOOL]: mempoolBody({ JPY: 7_250_000 }) }, { storage });
       assert.equal((await client.getRates(["jpy"])).rates.jpy, 7_250_000);
       assert.equal((await client.getRates(["jpy"])).status, "cached");
@@ -340,9 +340,9 @@ describe("保存つきのクライアント", () => {
   });
 });
 
-test("<script> 用の版が window.BtcRate を作る", async () => {
+test("<script> 用の版が window.BtcFiatRate を作る", async () => {
   const window = {};
-  const code = await readFile(new URL("../dist/btc-rate.global.js", import.meta.url), "utf8");
+  const code = await readFile(new URL("../dist/btc-fiat-rate.global.js", import.meta.url), "utf8");
   runInNewContext(code, { window });
-  assert.deepEqual(Object.keys(window.BtcRate).sort(), ["BtcRateError", "coingecko", "coinlore", "createRateClient", "defaultSources", "fetchBtcRates", "mempoolSpace"]);
+  assert.deepEqual(Object.keys(window.BtcFiatRate).sort(), ["BtcRateError", "coingecko", "coinlore", "createRateClient", "defaultSources", "fetchBtcRates", "mempoolSpace"]);
 });

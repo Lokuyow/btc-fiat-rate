@@ -1,11 +1,12 @@
 {
-  "name": "btc-rate",
-  "version": "0.2.1",
+  "name": "btc-fiat-rate",
+  "version": "0.3.0",
   "private": true,
-  "description": "ビットコインの対法定通貨レートを、複数の取得元から優先順に取得する（非商用向け）",
+  "description": "ビットコインの対法定通貨レートを、複数の取得元から優先順に取得する",
+  "license": "MIT",
   "type": "module",
-  "exports": "./btc-rate.js",
-  "files": ["btc-rate.js", "dist"],
+  "exports": "./btc-fiat-rate.js",
+  "files": ["btc-fiat-rate.js", "dist"],
   "engines": { "node": ">=22" },
   "scripts": {
     "build": "node scripts/build-global.mjs",

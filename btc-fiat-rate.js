@@ -1,7 +1,11 @@
 /**
- * btc-rate 0.2.1: ビットコインの対法定通貨レートを、複数の取得元から優先順に取得する。
+ * btc-fiat-rate 0.3.0: ビットコインの対法定通貨レートを、複数の取得元から優先順に取得する。
  *
- * 非商用向け。取得元の規約による制限なので、使う前に README の「使う条件」を読むこと。
+ * @license MIT
+ * Copyright (c) 2026 Lokuyow
+ *
+ * ライセンスはこのコードだけのもの。取得元の API には別の規約があり、既定の取得元のままなら非商用向け。
+ * 使う前に README の「取得元の規約」を読むこと。
  *
  * - 平均はしない。優先順に1つずつ試し、最初に使えた取得元の値をそのまま返す。
  * - 1つの結果に複数の取得元の値を混ぜない。出典を1つに決められるようにするため。
@@ -294,7 +298,7 @@ function normalizeCodes(codes) {
 export function createRateClient({
   sources = defaultSources(),
   storage = defaultStorage(),
-  storageKey = "btcRate",
+  storageKey = "btcFiatRate",
   refreshMs = 10 * MINUTE_MS,
   retryMs = MINUTE_MS,
   keepMs = 24 * HOUR_MS,
