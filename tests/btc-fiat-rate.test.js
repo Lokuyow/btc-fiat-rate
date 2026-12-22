@@ -40,6 +40,15 @@ describe("優先順の切り替え", () => {
     assert.deepEqual(defaultSources().map(({ id }) => id), ["coingecko", "coinlore", "mempool"]);
   });
 
+  test("Object.hasOwn のない古いブラウザでも取得できる", async (t) => {
+    const { hasOwn } = Object;
+    t.after(() => { Object.hasOwn = hasOwn; });
+    delete Object.hasOwn;
+    const net = fakeFetch({ [GECKO]: 429, [LORE]: loreBody({ JPY: "7250000.00" }) });
+    const result = await fetchBtcRates({ codes: ["jpy"], fetch: net.fetch, now });
+    assert.equal(result.source.id, "coinlore");
+  });
+
   test("先頭の取得元が使えれば、ほかには接続しない", async () => {
     const net = fakeFetch({ [GECKO]: geckoBody({ jpy: 7374121.380656785, usd: 45602.587368421 }) });
     const result = await fetchBtcRates({ codes: ["JPY", "usd"], fetch: net.fetch, now });
