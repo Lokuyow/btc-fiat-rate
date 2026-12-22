@@ -215,6 +215,14 @@ describe("保存つきのクライアント", () => {
     assert.equal(net.calls.length, 2);
   });
 
+  test("取得元に頼んだ通貨のレートがなければ、空の結果ではなく null", async () => {
+    const { client } = setup({ [MEMPOOL]: mempoolBody({ JPY: 7_250_000 }), [LORE]: 500 });
+    assert.deepEqual((await client.getRates(["jpy", "usd"])).missing, ["usd"]);
+    assert.equal(await client.getRates(["usd"]), null);
+    assert.equal(await client.getRates(["usd"], { force: true }), null);
+    assert.equal((await client.getRates(["jpy"])).status, "cached");
+  });
+
   test("初めての利用者がすべての取得元に断られたら null。次の呼び出しで取れれば表示できる", async () => {
     const responses = { [GECKO]: 429, [LORE]: "<html></html>", [MEMPOOL]: new TypeError("Failed to fetch") };
     const failures = [];

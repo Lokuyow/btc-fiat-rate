@@ -1,6 +1,6 @@
 # btc-rate
 
-ビットコインの円などのレートを、複数の取得元から優先順に取得する部品です。1ファイル、依存パッケージなし。利用者のブラウザから各APIを直接呼び、サーバーは要りません。
+ビットコインの円などのレートを、複数の取得元から優先順に取得する部品です。1ファイル、依存パッケージなし。利用者のブラウザから各APIを直接呼び、サーバーは要りません。Safari 15.4、Chrome 93、Firefox 92以降で使える書き方にしています。
 
 **非商用向けです。** 取得元のAPIの規約による制限なので、使う前に「使う条件」を読んでください。
 
@@ -53,6 +53,7 @@ const result = await client.getRates(["jpy", "usd"]);
 
 if (result) {
   result.rates.jpy;      // 1 BTC の円価格
+  result.missing;        // レートがなかった通貨（例: []）
   result.status;         // "live"（取得した） "cached"（10分以内の保存値） "stale"（古い値）
   result.updatedAt;      // 取得元が示す時刻（ミリ秒）
   result.source.credit;  // 出典表示 { text, url }

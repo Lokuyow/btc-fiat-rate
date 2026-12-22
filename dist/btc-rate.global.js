@@ -307,11 +307,13 @@ function createRateClient({
     }
   }
 
+  /** 頼まれた通貨だけを取り出す。1つもなければ null */
   function present(entry, codes, status) {
     const rates = {};
     for (const code of codes) {
       if (entry.rates[code] !== undefined) rates[code] = entry.rates[code];
     }
+    if (Object.keys(rates).length === 0) return null;
     return {
       rates,
       missing: codes.filter((code) => rates[code] === undefined),
@@ -319,12 +321,6 @@ function createRateClient({
       source: entry.source,
       status,
     };
-  }
-
-  /** 保存した値を古い値として返す。頼まれた通貨が1つもなければ null */
-  function presentSaved(codes) {
-    const result = cached && present(cached, codes, "stale");
-    return result && Object.keys(result.rates).length > 0 ? result : null;
   }
 
   function isFresh(entry, codes) {
@@ -340,7 +336,7 @@ function createRateClient({
       const { errors, ...result } = await fetchBtcRates({ ...fetchOptions, codes: allCodes, sources, now });
       if (errors.length > 0) onErrors(errors);
       if (result.stale) {
-        const saved = presentSaved(codes);
+        const saved = cached && present(cached, codes, "stale");
         if (saved && saved.updatedAt >= result.updatedAt) return saved;
         if (now() - result.updatedAt > keepMs) return null;
       }
@@ -349,7 +345,7 @@ function createRateClient({
     } catch (error) {
       if (!(error instanceof BtcRateError)) throw error;
       onErrors(error.errors);
-      return presentSaved(codes);
+      return cached && present(cached, codes, "stale");
     }
   }
 
@@ -358,7 +354,7 @@ function createRateClient({
      * @param {string[]} codes
      * @param {{force?: boolean}} [options] force: 保存した値が新しくても取り直す
      * @returns {Promise<{rates: Record<string, number>, missing: string[], updatedAt: number, source: object, status: 'live'|'cached'|'stale'}|null>}
-     *   keepMs 以内の値がどこからも得られなければ null
+     *   頼んだ通貨の keepMs 以内の値がどこからも得られなければ null
      */
     async getRates(codes, { force = false } = {}) {
       const wanted = normalizeCodes(codes);
