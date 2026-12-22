@@ -251,7 +251,7 @@ function normalizeCodes(codes) {
 /**
  * 取得した値を保存し、新しいうちは使い回すクライアントを作る。
  *
- * @param {object} options
+ * @param {object} [options]
  * @param {object[]} [options.sources] 取得元。先頭ほど優先
  * @param {Storage|null} [options.storage] getItem / setItem / removeItem を持つもの。既定は localStorage
  * @param {string} [options.storageKey]
@@ -270,7 +270,7 @@ function createRateClient({
   onErrors = () => {},
   now = Date.now,
   ...fetchOptions
-}) {
+} = {}) {
   const inFlight = new Map();
   // 保存できない環境でも、ページを開いている間は使い回す
   let cached = load();
@@ -334,8 +334,10 @@ function createRateClient({
   }
 
   async function refresh(codes) {
+    // 保存は1件だけなので、保存中の通貨もまとめて取り直す。別々の通貨を交互に頼まれても、毎回の再取得にならない
+    const allCodes = [...codes, ...Object.keys(cached?.rates ?? {})];
     try {
-      const { errors, ...result } = await fetchBtcRates({ ...fetchOptions, codes, sources, now });
+      const { errors, ...result } = await fetchBtcRates({ ...fetchOptions, codes: allCodes, sources, now });
       if (errors.length > 0) onErrors(errors);
       if (result.stale) {
         const saved = presentSaved(codes);
@@ -363,7 +365,7 @@ function createRateClient({
       dropExpired();
       if (!force && cached && isFresh(cached, wanted)) return present(cached, wanted, "cached");
 
-      const key = wanted.toSorted().join(",");
+      const key = [...wanted].sort().join(",");
       if (!inFlight.has(key)) inFlight.set(key, refresh(wanted).finally(() => inFlight.delete(key)));
       return inFlight.get(key);
     },

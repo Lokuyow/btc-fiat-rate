@@ -9,7 +9,7 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const now = () => NOW;
 
-/** ホスト名ごとに応答を決める fetch。値が関数なら呼び出し、Error なら失敗、数値なら HTTP ステータス */
+/** ホスト名ごとに応答を決める fetch。値が関数なら呼び出し、Error なら失敗、数値なら HTTP ステータス、文字列なら本文そのもの */
 function fakeFetch(responses) {
   const calls = [];
   const fetch = async (url, init) => {
@@ -18,7 +18,7 @@ function fakeFetch(responses) {
     const body = typeof entry === "function" ? await entry(new URL(url), init) : entry;
     if (body instanceof Error) throw body;
     if (typeof body === "number") return { ok: false, status: body };
-    return { ok: true, status: 200, json: async () => body };
+    return { ok: true, status: 200, json: async () => (typeof body === "string" ? JSON.parse(body) : body) };
   };
   return { fetch, calls, hosts: () => calls.map(({ hostname }) => hostname) };
 }
@@ -53,8 +53,11 @@ describe("優先順の切り替え", () => {
   });
 
   for (const [name, broken] of [
-    ["通信エラー", new Error("offline")],
+    ["通信エラーや、CORS で読めない応答", new TypeError("Failed to fetch")],
     ["回数制限（HTTP 429）", 429],
+    ["アクセス拒否（HTTP 403）", 403],
+    ["HTTP 200 で返る確認ページの HTML", "<!DOCTYPE html><title>Just a moment...</title>"],
+    ["null", null],
     ["想定外の形", { status: { error_code: 429 } }],
     ["0 の値", geckoBody({ jpy: 0 })],
     ["空文字の値", geckoBody({ jpy: "" })],
@@ -192,6 +195,34 @@ describe("保存つきのクライアント", () => {
     assert.equal(net.calls.length, 1);
     await client.getRates(["jpy"], { force: true });
     assert.equal(net.calls.length, 2);
+  });
+
+  test("設定なしで作れ、既定の並びを使う", async (t) => {
+    const net = fakeFetch({ [GECKO]: 429, [LORE]: loreBody({ JPY: "7250000" }, { at: new Date().toISOString() }) });
+    t.mock.method(globalThis, "fetch", net.fetch);
+    const result = await createRateClient().getRates(["jpy"]);
+    assert.equal(result.status, "live");
+    assert.deepEqual(net.hosts(), [GECKO, LORE]);
+  });
+
+  test("別々の通貨を交互に頼まれても、新しいうちは再取得しない", async () => {
+    const { client, net } = setup({ [MEMPOOL]: mempoolBody({ JPY: 7_250_000, USD: 44_800 }) });
+    await client.getRates(["jpy"]);
+    await client.getRates(["usd"]);
+    assert.equal((await client.getRates(["jpy"])).status, "cached");
+    const usd = await client.getRates(["usd"]);
+    assert.deepEqual(usd.rates, { usd: 44_800 });
+    assert.equal(net.calls.length, 2);
+  });
+
+  test("初めての利用者がすべての取得元に断られたら null。次の呼び出しで取れれば表示できる", async () => {
+    const responses = { [GECKO]: 429, [LORE]: "<html></html>", [MEMPOOL]: new TypeError("Failed to fetch") };
+    const failures = [];
+    const { client } = setup(responses, { sources: defaultSources(), onErrors: (errors) => failures.push(errors) });
+    assert.equal(await client.getRates(["jpy"]), null);
+    assert.deepEqual(failures[0].map(({ source }) => source), ["coingecko", "coinlore", "mempool"]);
+    responses[LORE] = loreBody({ JPY: "7250000" });
+    assert.equal((await client.getRates(["jpy"])).rates.jpy, 7_250_000);
   });
 
   test("同時に呼んでも取得は1回", async () => {
