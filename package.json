@@ -1,0 +1,14 @@
+{
+  "name": "btc-rate",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ビットコインの対法定通貨レートを、複数の取得元から優先順に取得する",
+  "type": "module",
+  "exports": "./btc-rate.js",
+  "files": ["btc-rate.js", "dist"],
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "node scripts/build-global.mjs",
+    "test": "node scripts/build-global.mjs --check && node --test"
+  }
+}
