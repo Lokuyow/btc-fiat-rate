@@ -2,7 +2,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
-import { BtcRateError, coingecko, coinlore, createRateClient, fetchBtcRates, mempoolSpace } from "../btc-rate.js";
+import { BtcRateError, coingecko, coinlore, createRateClient, defaultSources, fetchBtcRates, mempoolSpace } from "../btc-rate.js";
 
 const NOW = Date.parse("2026-12-22T05:10:00Z");
 const MINUTE = 60_000;
@@ -35,58 +35,69 @@ const loreBody = (prices, { at = "2026-12-22T05:08:01Z", coins = {} } = {}) => (
 const mempoolBody = (prices, ageMs = 5 * MINUTE) => ({ time: (NOW - ageMs) / 1000, ...prices });
 const geckoBody = (prices, ageMs = MINUTE) => ({ bitcoin: { ...prices, last_updated_at: (NOW - ageMs) / 1000 } });
 
-const all = [coinlore(), mempoolSpace(), coingecko()];
-
 describe("優先順の切り替え", () => {
+  test("既定の並びは CoinGecko、CoinLore、mempool.space", () => {
+    assert.deepEqual(defaultSources().map(({ id }) => id), ["coingecko", "coinlore", "mempool"]);
+  });
+
   test("先頭の取得元が使えれば、ほかには接続しない", async () => {
-    const net = fakeFetch({ [LORE]: loreBody({ JPY: "7374121.380656785", USD: "45602.587368421" }) });
-    const result = await fetchBtcRates({ codes: ["JPY", "usd"], sources: all, fetch: net.fetch, now });
+    const net = fakeFetch({ [GECKO]: geckoBody({ jpy: 7374121.380656785, usd: 45602.587368421 }) });
+    const result = await fetchBtcRates({ codes: ["JPY", "usd"], fetch: net.fetch, now });
     assert.deepEqual(result.rates, { jpy: 7374121.380656785, usd: 45602.587368421 });
-    assert.equal(result.source.name, "CoinLore");
-    assert.equal(result.updatedAt, Date.parse("2026-12-22T05:08:01Z"));
+    assert.equal(result.source.name, "CoinGecko");
+    assert.equal(result.updatedAt, NOW - MINUTE);
     assert.equal(result.stale, false);
     assert.deepEqual(result.errors, []);
-    assert.deepEqual(net.hosts(), [LORE]);
+    assert.deepEqual(net.hosts(), [GECKO]);
+    assert.equal(net.calls[0].searchParams.get("vs_currencies"), "jpy,usd");
   });
 
   for (const [name, broken] of [
     ["通信エラー", new Error("offline")],
-    ["HTTP 429", 429],
-    ["想定外の形", { error: { code: "x" } }],
-    ["0 の値", loreBody({ JPY: "0" })],
-    ["空文字の値", loreBody({ JPY: "" })],
-    ["時刻が読めない", loreBody({ JPY: "7300000" }, { at: "?" })],
+    ["回数制限（HTTP 429）", 429],
+    ["想定外の形", { status: { error_code: 429 } }],
+    ["0 の値", geckoBody({ jpy: 0 })],
+    ["空文字の値", geckoBody({ jpy: "" })],
+    ["時刻がない", { bitcoin: { jpy: 7_300_000 } }],
   ]) {
     test(`${name}なら次の取得元に切り替え、値を混ぜない`, async () => {
-      const net = fakeFetch({ [LORE]: broken, [MEMPOOL]: mempoolBody({ JPY: 7_250_000, USD: 44_800 }) });
-      const result = await fetchBtcRates({ codes: ["jpy"], sources: all, fetch: net.fetch, now });
+      const net = fakeFetch({ [GECKO]: broken, [LORE]: loreBody({ JPY: "7250000", USD: "44800" }) });
+      const result = await fetchBtcRates({ codes: ["jpy"], fetch: net.fetch, now });
       assert.deepEqual(result.rates, { jpy: 7_250_000 });
-      assert.equal(result.source.id, "mempool");
-      assert.equal(result.errors.length, 1);
-      assert.equal(result.errors[0].source, "coinlore");
+      assert.equal(result.source.id, "coinlore");
+      assert.deepEqual(result.errors.map(({ source }) => source), ["coingecko"]);
+      assert.deepEqual(net.hosts(), [GECKO, LORE]);
     });
   }
 
+  test("CoinGecko も CoinLore も使えなければ mempool.space を使う", async () => {
+    const net = fakeFetch({ [GECKO]: 429, [LORE]: 429, [MEMPOOL]: mempoolBody({ JPY: 7_250_000 }) });
+    const result = await fetchBtcRates({ codes: ["jpy"], fetch: net.fetch, now });
+    assert.equal(result.source.id, "mempool");
+    assert.deepEqual(result.errors.map(({ message }) => message), ["HTTP 429", "HTTP 429"]);
+  });
+
   test("応答がなければ時間切れで次へ進む", async () => {
     const hang = (_url, { signal }) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
-    const net = fakeFetch({ [LORE]: hang, [MEMPOOL]: mempoolBody({ JPY: 7_250_000 }) });
-    const result = await fetchBtcRates({ codes: ["jpy"], sources: all, fetch: net.fetch, now, timeoutMs: 10 });
-    assert.equal(result.source.id, "mempool");
+    const net = fakeFetch({ [GECKO]: hang, [LORE]: loreBody({ JPY: "7250000" }) });
+    const result = await fetchBtcRates({ codes: ["jpy"], fetch: net.fetch, now, timeoutMs: 10 });
+    assert.equal(result.source.id, "coinlore");
     assert.match(result.errors[0].message, /timed out/);
   });
 
   test("全部失敗したら、取得元ごとの理由つきでエラーになる", async () => {
     const net = fakeFetch({ [LORE]: 500, [MEMPOOL]: 429, [GECKO]: new Error("offline") });
-    await assert.rejects(fetchBtcRates({ codes: ["jpy"], sources: all, fetch: net.fetch, now }), (error) => {
+    await assert.rejects(fetchBtcRates({ codes: ["jpy"], fetch: net.fetch, now }), (error) => {
       assert.ok(error instanceof BtcRateError);
-      assert.deepEqual(error.errors.map(({ source }) => source), ["coinlore", "mempool", "coingecko"]);
+      assert.deepEqual(error.errors.map(({ source }) => source), ["coingecko", "coinlore", "mempool"]);
       return true;
     });
   });
 
   test("全通貨を扱える取得元を先に試し、一部だけの取得元は最後にする", async () => {
     const net = fakeFetch({ [LORE]: 500, [GECKO]: 500, [MEMPOOL]: mempoolBody({ JPY: 7_250_000 }) });
-    const result = await fetchBtcRates({ codes: ["jpy", "eth"], sources: all, fetch: net.fetch, now });
+    const sources = [mempoolSpace(), coinlore(), coingecko()];
+    const result = await fetchBtcRates({ codes: ["jpy", "eth"], sources, fetch: net.fetch, now });
     assert.deepEqual(net.hosts(), [LORE, GECKO, MEMPOOL]);
     assert.deepEqual(result.rates, { jpy: 7_250_000 });
     assert.deepEqual(result.missing, ["eth"]);
@@ -94,43 +105,32 @@ describe("優先順の切り替え", () => {
 });
 
 test("一部の通貨が欠けていれば次を試し、そろう取得元がなければ欠けの少ないものを使う", async () => {
-  const net = fakeFetch({ [LORE]: loreBody({ USD: "45602" }), [MEMPOOL]: mempoolBody({ JPY: -1, USD: 44_800 }), [GECKO]: geckoBody({ jpy: 7_300_000, usd: 45_000 }) });
-  const complete = await fetchBtcRates({ codes: ["jpy", "usd"], sources: all, fetch: net.fetch, now });
-  assert.equal(complete.source.id, "coingecko");
-  const partial = await fetchBtcRates({ codes: ["jpy", "usd"], sources: all.slice(0, 2), fetch: net.fetch, now });
-  assert.equal(partial.source.id, "coinlore");
+  const responses = { [GECKO]: geckoBody({ usd: 45_000 }), [LORE]: loreBody({ JPY: "7300000", USD: "45602" }), [MEMPOOL]: mempoolBody({ JPY: -1, USD: 44_800 }) };
+  const net = fakeFetch(responses);
+  const complete = await fetchBtcRates({ codes: ["jpy", "usd"], fetch: net.fetch, now });
+  assert.equal(complete.source.id, "coinlore");
+  responses[LORE] = 500;
+  const partial = await fetchBtcRates({ codes: ["jpy", "usd"], fetch: net.fetch, now });
+  assert.equal(partial.source.id, "coingecko");
   assert.deepEqual(partial.missing, ["jpy"]);
 });
 
-describe("古い値と急な変化", () => {
+describe("古い値", () => {
   test("古い値なら次を試し、全部古ければいちばん新しいものを stale で返す", async () => {
     const net = fakeFetch({
+      [GECKO]: geckoBody({ jpy: 7_200_000 }, 3 * HOUR),
       [LORE]: loreBody({ JPY: "7000000" }, { at: "2026-12-22T00:00:00Z" }),
       [MEMPOOL]: mempoolBody({ JPY: 7_100_000 }, 2 * HOUR),
     });
-    const result = await fetchBtcRates({ codes: ["jpy"], sources: [coinlore(), mempoolSpace()], fetch: net.fetch, now });
+    const result = await fetchBtcRates({ codes: ["jpy"], fetch: net.fetch, now });
     assert.equal(result.stale, true);
     assert.equal(result.source.id, "mempool");
   });
 
-  const reference = { jpy: 7_300_000 };
-
-  test("1つだけ桁違いなら捨てて、次の取得元を使う", async () => {
-    const net = fakeFetch({ [LORE]: loreBody({ JPY: "73000" }), [MEMPOOL]: mempoolBody({ JPY: 7_250_000 }) });
-    const result = await fetchBtcRates({ codes: ["jpy"], sources: all, reference, fetch: net.fetch, now });
-    assert.equal(result.rates.jpy, 7_250_000);
-  });
-
-  test("2つの取得元が一致すれば本当の急変とみなし、優先順の高いほうを返す", async () => {
-    const net = fakeFetch({ [LORE]: loreBody({ JPY: "5000000" }), [MEMPOOL]: mempoolBody({ JPY: 5_100_000 }) });
-    const result = await fetchBtcRates({ codes: ["jpy"], sources: all, reference, fetch: net.fetch, now });
-    assert.equal(result.rates.jpy, 5_000_000);
-    assert.equal(result.source.id, "coinlore");
-  });
-
-  test("急変を確かめられなければエラーにする", async () => {
-    const net = fakeFetch({ [LORE]: loreBody({ JPY: "73000" }), [MEMPOOL]: 500, [GECKO]: 500 });
-    await assert.rejects(fetchBtcRates({ codes: ["jpy"], sources: all, reference, fetch: net.fetch, now }), /unconfirmed price jump/);
+  test("1時間に1回の更新なら、次の更新の直前でも古いとみなさない", async () => {
+    const net = fakeFetch({ [MEMPOOL]: mempoolBody({ JPY: 7_100_000 }, 65 * MINUTE) });
+    const result = await fetchBtcRates({ codes: ["jpy"], sources: [mempoolSpace()], fetch: net.fetch, now });
+    assert.equal(result.stale, false);
   });
 });
 
@@ -167,14 +167,6 @@ describe("取得元ごとの形式", () => {
     assert.equal(codes.length, 58);
     assert.deepEqual(codes.filter((code) => !coinlore().supports(code)), []);
   });
-
-  test("CoinGecko: 中継先の URL に差し替えられる", async () => {
-    const net = fakeFetch({ "example.test": geckoBody({ jpy: 7_300_000 }) });
-    const source = coingecko({ endpoint: "https://example.test/rate", commercialUse: "allowed" });
-    const result = await fetchBtcRates({ codes: ["jpy"], sources: [source], fetch: net.fetch, now });
-    assert.deepEqual(result.rates, { jpy: 7_300_000 });
-    assert.equal(net.calls[0].pathname, "/rate");
-  });
 });
 
 describe("保存つきのクライアント", () => {
@@ -186,7 +178,7 @@ describe("保存つきのクライアント", () => {
   function setup(responses, { storage = memoryStorage(), ...options } = {}) {
     const clock = { ms: NOW };
     const net = fakeFetch(responses);
-    const make = () => createRateClient({ sources: [mempoolSpace(), coingecko()], storage, fetch: net.fetch, now: () => clock.ms, ...options });
+    const make = () => createRateClient({ sources: [mempoolSpace(), coinlore()], storage, fetch: net.fetch, now: () => clock.ms, ...options });
     return { clock, net, storage, make, client: make() };
   }
 
@@ -209,7 +201,7 @@ describe("保存つきのクライアント", () => {
   });
 
   test("全部失敗したら 24 時間以内の値を stale で返し、それより古ければ消して null", async () => {
-    const responses = { [MEMPOOL]: mempoolBody({ JPY: 7_250_000 }), [GECKO]: 500 };
+    const responses = { [MEMPOOL]: mempoolBody({ JPY: 7_250_000 }), [LORE]: 500 };
     const failures = [];
     const { client, clock, storage } = setup(responses, { onErrors: (errors) => failures.push(errors) });
     await client.getRates(["jpy"]);
@@ -224,8 +216,27 @@ describe("保存つきのクライアント", () => {
     assert.equal(storage.data.size, 0);
   });
 
+  test("半値になっても、そのまま新しい値として使う", async () => {
+    const responses = { [MEMPOOL]: mempoolBody({ JPY: 7_250_000 }), [LORE]: 500 };
+    const { client } = setup(responses);
+    await client.getRates(["jpy"]);
+    responses[MEMPOOL] = mempoolBody({ JPY: 3_600_000 });
+    const result = await client.getRates(["jpy"], { force: true });
+    assert.equal(result.status, "live");
+    assert.equal(result.rates.jpy, 3_600_000);
+  });
+
+  test("失敗したとき、頼まれた通貨が保存した値になければ null", async () => {
+    const responses = { [MEMPOOL]: mempoolBody({ JPY: 7_250_000 }), [LORE]: 500 };
+    const { client } = setup(responses);
+    await client.getRates(["jpy"]);
+    responses[MEMPOOL] = 500;
+    assert.equal(await client.getRates(["usd"]), null);
+    assert.equal((await client.getRates(["jpy"])).rates.jpy, 7_250_000);
+  });
+
   test("取得元の値そのものが keepMs より古ければ使わない", async () => {
-    const { client } = setup({ [MEMPOOL]: mempoolBody({ JPY: 7_250_000 }, 3 * HOUR), [GECKO]: 500 }, { keepMs: 2 * HOUR });
+    const { client } = setup({ [MEMPOOL]: mempoolBody({ JPY: 7_250_000 }, 3 * HOUR), [LORE]: 500 }, { keepMs: 2 * HOUR });
     assert.equal(await client.getRates(["jpy"]), null);
   });
 
@@ -244,5 +255,5 @@ test("<script> 用の版が window.BtcRate を作る", async () => {
   const window = {};
   const code = await readFile(new URL("../dist/btc-rate.global.js", import.meta.url), "utf8");
   runInNewContext(code, { window });
-  assert.deepEqual(Object.keys(window.BtcRate).sort(), ["BtcRateError", "coingecko", "coinlore", "createRateClient", "fetchBtcRates", "mempoolSpace"]);
+  assert.deepEqual(Object.keys(window.BtcRate).sort(), ["BtcRateError", "coingecko", "coinlore", "createRateClient", "defaultSources", "fetchBtcRates", "mempoolSpace"]);
 });
