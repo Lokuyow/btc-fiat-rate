@@ -317,6 +317,18 @@ describe("保存つきのクライアント", () => {
     assert.equal(await client.getRates(["jpy"]), null);
   });
 
+  test("保存した値が正の数でなければ、表示せずに取り直す", async () => {
+    for (const jpy of [null, "7250000", 0, -5, {}]) {
+      const saved = { rates: { usd: 44_800, jpy }, missing: [], updatedAt: NOW, fetchedAt: NOW, stale: false, sourceId: "mempool" };
+      const storage = memoryStorage({ btcRate: JSON.stringify(saved) });
+      const { client, net } = setup({ [MEMPOOL]: mempoolBody({ JPY: 7_250_000 }) }, { storage });
+      const result = await client.getRates(["jpy"]);
+      assert.equal(result.status, "live");
+      assert.equal(result.rates.jpy, 7_250_000);
+      assert.equal(net.calls.length, 1);
+    }
+  });
+
   test("壊れた保存データや、保存できない環境でも動く", async () => {
     const throwing = { getItem() { throw new Error("denied"); }, setItem() { throw new Error("denied"); }, removeItem() { throw new Error("denied"); } };
     for (const storage of [null, throwing, memoryStorage({ btcRate: "[1,2" }), memoryStorage({ btcRate: "null" })]) {

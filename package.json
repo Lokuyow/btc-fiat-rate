@@ -1,6 +1,6 @@
 {
   "name": "btc-rate",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "ビットコインの対法定通貨レートを、複数の取得元から優先順に取得する（非商用向け）",
   "type": "module",

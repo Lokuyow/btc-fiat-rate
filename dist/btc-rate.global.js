@@ -1,7 +1,7 @@
 // btc-rate.js から自動生成。直接編集しない（npm run build）
 window.BtcRate = (() => {
 /**
- * btc-rate 0.2.0: ビットコインの対法定通貨レートを、複数の取得元から優先順に取得する。
+ * btc-rate 0.2.1: ビットコインの対法定通貨レートを、複数の取得元から優先順に取得する。
  *
  * 非商用向け。取得元の規約による制限なので、使う前に README の「使う条件」を読むこと。
  *
@@ -27,16 +27,34 @@ const CLOCK_AGREE_MS = 10 * MINUTE_MS;
 
 /* ------------------------------------------------------------------ *
  * 取得元
- *
- * 取得元は次の形のオブジェクト。自分で書いて sources に加えてもよい。
- *   id            保存データに残す識別子
- *   name          画面に出す名前
- *   credit        出典表示 { text, url }
- *   supports(code)            その通貨を扱えるか
- *   fetch(codes, fetchJson)   { rates: { jpy: 値, … }, updatedAt: ミリ秒 } を返す
  * ------------------------------------------------------------------ */
 
-/** CoinGecko のキーなし公開 API。出典表示が必要。回数制限が厳しく、超えると 429 が返る */
+/**
+ * 取得元。この形のオブジェクトを自分で書いて sources に加えてもよい。
+ *
+ * @typedef {object} RateSource
+ * @property {string} id 保存データに残す識別子
+ * @property {string} name 画面に出す名前
+ * @property {{text: string, url: string}} credit 出典表示
+ * @property {(code: string) => boolean} supports その通貨を扱えるか
+ * @property {(codes: string[], fetchJson: (url: string) => Promise<any>) => Promise<{rates: Record<string, any>, updatedAt: number}>} fetch
+ *   rates は小文字の通貨コードごとの値、updatedAt は取得元が示す時刻（ミリ秒）
+ */
+
+/**
+ * @typedef {object} RateResult
+ * @property {Record<string, number>} rates 1 BTC あたりの額
+ * @property {string[]} missing 使った取得元にレートがなかった通貨
+ * @property {number} updatedAt 取得元が示す時刻（ミリ秒）
+ * @property {RateSource} source 使った取得元
+ */
+
+/** @typedef {{source: string, message: string}} SourceError 取得元の id と、使えなかった理由 */
+
+/**
+ * CoinGecko のキーなし公開 API。出典表示が必要。回数制限が厳しく、超えると 429 が返る
+ * @returns {RateSource}
+ */
 function coingecko() {
   return {
     id: "coingecko",
@@ -69,7 +87,10 @@ const COINLORE_CRYPTO_IDS = {
 /** 1回に指定できる通貨の上限 */
 const COINLORE_MAX_VS = 10;
 
-/** CoinLore。キー不要。出典リンクが必要 */
+/**
+ * CoinLore。キー不要。出典リンクが必要
+ * @returns {RateSource}
+ */
 function coinlore() {
   const isCrypto = (code) => Object.hasOwn(COINLORE_CRYPTO_IDS, code);
   return {
@@ -104,7 +125,10 @@ function coinlore() {
 
 const MEMPOOL_CURRENCIES = new Set(["usd", "eur", "gbp", "cad", "chf", "aud", "jpy"]);
 
-/** mempool.space。キー不要。7通貨だけ */
+/**
+ * mempool.space。キー不要。7通貨だけ
+ * @returns {RateSource}
+ */
 function mempoolSpace() {
   return {
     id: "mempool",
@@ -121,7 +145,10 @@ function mempoolSpace() {
   };
 }
 
-/** 既定の取得元。先頭ほど優先 */
+/**
+ * 既定の取得元。先頭ほど優先
+ * @returns {RateSource[]}
+ */
 function defaultSources() {
   return [coingecko(), coinlore(), mempoolSpace()];
 }
@@ -132,6 +159,7 @@ function defaultSources() {
 
 /** どの取得元からも使える値が得られなかったときのエラー。errors に取得元ごとの理由が入る */
 class BtcRateError extends Error {
+  /** @param {SourceError[]} errors */
   constructor(errors) {
     super(`BTC rate unavailable (${errors.map(({ source, message }) => `${source}: ${message}`).join("; ")})`);
     this.name = "BtcRateError";
@@ -144,13 +172,13 @@ class BtcRateError extends Error {
  *
  * @param {object} options
  * @param {string[]} options.codes 通貨コード（例: ["jpy", "usd"]）
- * @param {object[]} [options.sources] 取得元。先頭ほど優先
+ * @param {RateSource[]} [options.sources] 取得元。先頭ほど優先
  * @param {number} [options.timeoutMs]
  * @param {number} [options.maxAgeMs]
  * @param {typeof fetch} [options.fetch]
  * @param {() => number} [options.now]
- * @returns {Promise<{rates: Record<string, number>, missing: string[], updatedAt: number, stale: boolean, source: object, errors: object[]}>}
- *   missing は、その取得元にレートがなかった通貨。stale は、古い値しか得られなかったとき true。
+ * @returns {Promise<RateResult & {stale: boolean, errors: SourceError[]}>}
+ *   stale は、古い値しか得られなかったとき true。errors は、使えなかった取得元とその理由。
  */
 async function fetchBtcRates({
   codes,
@@ -255,14 +283,14 @@ function normalizeCodes(codes) {
  * 取得した値を保存し、新しいうちは使い回すクライアントを作る。
  *
  * @param {object} [options]
- * @param {object[]} [options.sources] 取得元。先頭ほど優先
+ * @param {RateSource[]} [options.sources] 取得元。先頭ほど優先
  * @param {Storage|null} [options.storage] getItem / setItem / removeItem を持つもの。既定は localStorage
  * @param {string} [options.storageKey]
  * @param {number} [options.refreshMs] 取得してからこの時間は再取得しない
  * @param {number} [options.retryMs] 新しい値が得られなかったあと、この時間は再取得しない
  * @param {number} [options.keepMs] 新しい値が得られないとき、この時間までの値なら古い値として返す。
  *   CoinGecko の規約が保存データを24時間以内に更新するよう求めているので、既定より長くしない
- * @param {(errors: object[]) => void} [options.onErrors] 失敗した取得元があったときに呼ぶ。ここで起きた例外は取得に影響しない
+ * @param {(errors: SourceError[]) => void} [options.onErrors] 失敗した取得元があったときに呼ぶ。ここで起きた例外は取得に影響しない
  * 残りの項目は fetchBtcRates と同じ。
  */
 function createRateClient({
@@ -286,8 +314,10 @@ function createRateClient({
     try {
       const saved = JSON.parse(storage.getItem(storageKey));
       const source = sources.find(({ id }) => id === saved.sourceId);
-      const valid = source && saved.rates && Array.isArray(saved.missing) &&
-        Number.isFinite(saved.updatedAt) && Number.isFinite(saved.fetchedAt);
+      // localStorage は同じドメインのほかのアプリや古い版とも共有なので、壊れた値を表示しないように確かめる
+      const values = Object.values(saved.rates);
+      const valid = source && values.length > 0 && values.every((value) => typeof value === "number" && toRate(value) !== null) &&
+        Array.isArray(saved.missing) && Number.isFinite(saved.updatedAt) && Number.isFinite(saved.fetchedAt);
       return valid ? { ...saved, source } : null;
     } catch {
       return null;
@@ -380,7 +410,7 @@ function createRateClient({
     /**
      * @param {string[]} codes
      * @param {{force?: boolean}} [options] force: 保存した値が新しくても、失敗した直後でも取り直す
-     * @returns {Promise<{rates: Record<string, number>, missing: string[], updatedAt: number, source: object, status: 'live'|'cached'|'stale'}|null>}
+     * @returns {Promise<(RateResult & {status: 'live'|'cached'|'stale'})|null>}
      *   頼んだ通貨の keepMs 以内の値がどこからも得られなければ null
      */
     async getRates(codes, { force = false } = {}) {
