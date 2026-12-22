@@ -130,6 +130,14 @@ describe("古い値", () => {
     assert.equal(result.source.id, "mempool");
   });
 
+  test("古く見える2つの取得元の時刻がそろえば、端末の時計のずれとみなして優先順の高いほうを使う", async () => {
+    const net = fakeFetch({ [GECKO]: geckoBody({ jpy: 7_300_000 }), [LORE]: loreBody({ JPY: "7250000" }) });
+    const result = await fetchBtcRates({ codes: ["jpy"], fetch: net.fetch, now: () => NOW + 48 * HOUR });
+    assert.equal(result.stale, false);
+    assert.equal(result.source.id, "coingecko");
+    assert.deepEqual(net.hosts(), [GECKO, LORE]);
+  });
+
   test("1時間に1回の更新なら、次の更新の直前でも古いとみなさない", async () => {
     const net = fakeFetch({ [MEMPOOL]: mempoolBody({ JPY: 7_100_000 }, 65 * MINUTE) });
     const result = await fetchBtcRates({ codes: ["jpy"], sources: [mempoolSpace()], fetch: net.fetch, now });
@@ -149,19 +157,21 @@ describe("取得元ごとの形式", () => {
     assert.ok(Math.abs(result.rates.eth - 30.5977) < 0.001);
   });
 
-  test("CoinLore: 通貨が 10 を超えたら分けて取得し、古いほうの時刻を使う", async () => {
-    const codes = ["jpy", "usd", "eur", "gbp", "aud", "cad", "chf", "cny", "krw", "twd", "inr"];
-    let call = 0;
+  test("CoinLore: 10 通貨を超えても、為替の一覧を使って2件の問い合わせで済ませる", async () => {
+    const codes = ["jpy", "usd", "eur", "gbp", "aud", "cad", "chf", "cny", "krw", "twd", "inr", "eth"];
+    const perUsd = { USD: "1", JPY: "161.704013", EUR: "0.93415", GBP: "0.78", AUD: "1.54", CAD: "1.43", CHF: "0.86", CNY: "7.1", KRW: "1450", INR: "88" };
     const net = fakeFetch({
-      [LORE]: (url) => loreBody(
-        Object.fromEntries(url.searchParams.get("vs").split(",").map((code) => [code.toUpperCase(), "100"])),
-        { at: `2026-12-22T05:0${8 - call++}:00Z` }
-      ),
+      [LORE]: (url) => (url.pathname.endsWith("/currencies/")
+        ? { data: Object.entries(perUsd).map(([code, rate]) => ({ code, rate_per_usd: rate })) }
+        : loreBody({ USD: "44968.286842105" }, { coins: { 80: { id: "80", prices: { USD: "1465.738" } } } })),
     });
     const result = await fetchBtcRates({ codes, sources: [coinlore()], fetch: net.fetch, now });
-    assert.equal(net.calls.length, 2);
-    assert.deepEqual(Object.keys(result.rates), codes);
-    assert.equal(result.updatedAt, Date.parse("2026-12-22T05:07:00Z"));
+    assert.deepEqual(net.calls.map(({ pathname, search }) => pathname + search), ["/api/v2/price/?ids=90,80&vs=usd", "/api/v2/currencies/"]);
+    // 期待値は、同じ時刻に vs=jpy で取った実際の値
+    assert.ok(Math.abs(result.rates.jpy - 7271552.440103476) < 0.01);
+    assert.equal(result.rates.usd, 44968.286842105);
+    assert.ok(Math.abs(result.rates.eth - 30.6796) < 0.001);
+    assert.deepEqual(result.missing, ["twd"]);
   });
 
   test("おいくらサッツの全通貨を CoinLore が扱える", () => {
@@ -226,11 +236,39 @@ describe("保存つきのクライアント", () => {
   test("初めての利用者がすべての取得元に断られたら null。次の呼び出しで取れれば表示できる", async () => {
     const responses = { [GECKO]: 429, [LORE]: "<html></html>", [MEMPOOL]: new TypeError("Failed to fetch") };
     const failures = [];
-    const { client } = setup(responses, { sources: defaultSources(), onErrors: (errors) => failures.push(errors) });
+    const { client, clock, net } = setup(responses, { sources: defaultSources(), onErrors: (errors) => failures.push(errors) });
     assert.equal(await client.getRates(["jpy"]), null);
+    assert.equal(await client.getRates(["jpy"]), null);
+    assert.equal(net.calls.length, 3, "失敗した直後は再取得しない");
+    clock.ms += MINUTE;
     assert.deepEqual(failures[0].map(({ source }) => source), ["coingecko", "coinlore", "mempool"]);
     responses[LORE] = loreBody({ JPY: "7250000" });
     assert.equal((await client.getRates(["jpy"])).rates.jpy, 7_250_000);
+  });
+
+  test("失敗した直後でも、force と、まだ試していない通貨は取りに行く", async () => {
+    const responses = { [MEMPOOL]: 500, [LORE]: 500 };
+    const { client, net } = setup(responses);
+    await client.getRates(["jpy"]);
+    responses[MEMPOOL] = mempoolBody({ JPY: 7_250_000, USD: 44_800 });
+    assert.equal((await client.getRates(["usd"])).status, "live");
+    assert.equal((await client.getRates(["jpy"], { force: true })).status, "live");
+    assert.equal(net.calls.length, 4);
+  });
+
+  test("端末の時計が2日進んでいても、値を出し、使い回す", async () => {
+    const { client, clock, net } = setup({ [MEMPOOL]: mempoolBody({ JPY: 7_250_000 }), [LORE]: loreBody({ JPY: "7300000" }) });
+    clock.ms += 48 * HOUR;
+    assert.equal((await client.getRates(["jpy"])).status, "live");
+    assert.equal((await client.getRates(["jpy"])).status, "cached");
+    assert.equal(net.calls.length, 2);
+  });
+
+  test("onErrors が例外を出しても、取得した値を返す", async (t) => {
+    const logged = t.mock.method(console, "error", () => {});
+    const { client } = setup({ [MEMPOOL]: 429, [LORE]: loreBody({ JPY: "7250000" }) }, { onErrors: () => { throw new Error("log failed"); } });
+    assert.equal((await client.getRates(["jpy"])).rates.jpy, 7_250_000);
+    assert.equal(logged.mock.callCount(), 1);
   });
 
   test("同時に呼んでも取得は1回", async () => {

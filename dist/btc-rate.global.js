@@ -22,6 +22,8 @@ const DEFAULT_TIMEOUT_MS = 5_000;
  * mempool.space の更新は、公開ソースの初期値だと1時間に1回なので、30分の余裕を持たせている。
  */
 const DEFAULT_MAX_AGE_MS = 90 * MINUTE_MS;
+/** 古く見える2つの取得元の時刻がこの差以内なら、端末の時計のほうが進んでいるとみなす */
+const CLOCK_AGREE_MS = 10 * MINUTE_MS;
 
 /* ------------------------------------------------------------------ *
  * 取得元
@@ -80,27 +82,22 @@ function coinlore() {
       const fiats = codes.filter((code) => !isCrypto(code));
       if (cryptos.length > 0 && !fiats.includes("usd")) fiats.push("usd");
 
-      const requests = [];
-      for (let i = 0; i < fiats.length; i += COINLORE_MAX_VS) {
-        const vs = fiats.slice(i, i + COINLORE_MAX_VS);
-        const ids = [COINLORE_BTC_ID];
-        if (vs.includes("usd")) ids.push(...cryptos.map((code) => COINLORE_CRYPTO_IDS[code]));
-        requests.push(fetchJson(`https://api.coinlore.net/api/v2/price/?ids=${ids.join(",")}&vs=${vs.join(",")}`));
-      }
-      const responses = await Promise.all(requests);
+      // 10通貨を超えたら、USD 建ての価格と為替の一覧から求める。何通貨でも問い合わせは2件で済む
+      const useTable = fiats.length > COINLORE_MAX_VS;
+      const ids = [COINLORE_BTC_ID, ...cryptos.map((code) => COINLORE_CRYPTO_IDS[code])];
+      const [{ data, meta }, table] = await Promise.all([
+        fetchJson(`https://api.coinlore.net/api/v2/price/?ids=${ids.join(",")}&vs=${useTable ? "usd" : fiats.join(",")}`),
+        useTable ? fetchJson("https://api.coinlore.net/api/v2/currencies/") : { data: [] },
+      ]);
 
+      // 値が欠けていれば計算結果が 0 や Infinity になり、readSource で除かれる
+      const { prices } = data[COINLORE_BTC_ID];
+      const btcUsd = toRate(prices.USD);
       const rates = {};
-      const usdPrices = {};
-      const times = [];
-      for (const { data, meta } of responses) {
-        times.push(Date.parse(meta.synced_at));
-        for (const [code, price] of Object.entries(data[COINLORE_BTC_ID].prices)) rates[code.toLowerCase()] = toRate(price);
-        for (const [id, coin] of Object.entries(data)) {
-          if (coin.prices.USD !== undefined) usdPrices[id] = toRate(coin.prices.USD);
-        }
-      }
-      for (const code of cryptos) rates[code] = usdPrices[COINLORE_BTC_ID] / usdPrices[COINLORE_CRYPTO_IDS[code]];
-      return { rates, updatedAt: Math.min(...times) };
+      for (const { code, rate_per_usd: perUsd } of table.data) rates[code.toLowerCase()] = btcUsd * toRate(perUsd);
+      for (const [code, price] of Object.entries(prices)) rates[code.toLowerCase()] = toRate(price);
+      for (const code of cryptos) rates[code] = btcUsd / toRate(data[COINLORE_CRYPTO_IDS[code]]?.prices.USD);
+      return { rates, updatedAt: Date.parse(meta.synced_at) };
     },
   };
 }
@@ -166,7 +163,7 @@ async function fetchBtcRates({
   const wanted = normalizeCodes(codes);
   const errors = [];
   let bestPartial = null;
-  let newestStale = null;
+  const staleResults = [];
 
   for (const source of orderByCoverage(sources, wanted)) {
     let result;
@@ -179,7 +176,10 @@ async function fetchBtcRates({
 
     if (now() - result.updatedAt > maxAgeMs) {
       errors.push({ source: source.id, message: "stale data" });
-      if (!newestStale || result.updatedAt > newestStale.updatedAt) newestStale = result;
+      // 別々の取得元が同じころに止まることは考えにくいので、時刻がそろえば端末の時計のずれとみなす
+      const twin = staleResults.find((other) => Math.abs(other.updatedAt - result.updatedAt) <= CLOCK_AGREE_MS);
+      if (twin) return { ...(twin.missing.length <= result.missing.length ? twin : result), stale: false, errors };
+      staleResults.push(result);
       continue;
     }
 
@@ -194,7 +194,10 @@ async function fetchBtcRates({
   }
 
   if (bestPartial) return { ...bestPartial, stale: false, errors };
-  if (newestStale) return { ...newestStale, stale: true, errors };
+  if (staleResults.length > 0) {
+    const newest = staleResults.reduce((a, b) => (b.updatedAt > a.updatedAt ? b : a));
+    return { ...newest, stale: true, errors };
+  }
   throw new BtcRateError(errors);
 }
 
@@ -256,9 +259,10 @@ function normalizeCodes(codes) {
  * @param {Storage|null} [options.storage] getItem / setItem / removeItem を持つもの。既定は localStorage
  * @param {string} [options.storageKey]
  * @param {number} [options.refreshMs] 取得してからこの時間は再取得しない
+ * @param {number} [options.retryMs] 新しい値が得られなかったあと、この時間は再取得しない
  * @param {number} [options.keepMs] 新しい値が得られないとき、この時間までの値なら古い値として返す。
  *   CoinGecko の規約が保存データを24時間以内に更新するよう求めているので、既定より長くしない
- * @param {(errors: object[]) => void} [options.onErrors] 失敗した取得元があったときに呼ぶ
+ * @param {(errors: object[]) => void} [options.onErrors] 失敗した取得元があったときに呼ぶ。ここで起きた例外は取得に影響しない
  * 残りの項目は fetchBtcRates と同じ。
  */
 function createRateClient({
@@ -266,12 +270,15 @@ function createRateClient({
   storage = defaultStorage(),
   storageKey = "btcRate",
   refreshMs = 10 * MINUTE_MS,
+  retryMs = MINUTE_MS,
   keepMs = 24 * HOUR_MS,
   onErrors = () => {},
   now = Date.now,
   ...fetchOptions
 } = {}) {
   const inFlight = new Map();
+  /** 通貨ごとの、新しい値が得られなかった時刻。ページを開き直せばすぐ試せるように、保存はしない */
+  const failedAt = new Map();
   // 保存できない環境でも、ページを開いている間は使い回す
   let cached = load();
 
@@ -298,7 +305,9 @@ function createRateClient({
   }
 
   function dropExpired() {
-    if (!cached || now() - cached.updatedAt <= keepMs) return;
+    // 端末の時計がずれていても使えるように、新しい値は取得した時刻から数える
+    const validFrom = cached?.stale ? cached.updatedAt : cached?.fetchedAt;
+    if (!cached || isWithin(validFrom, keepMs)) return;
     cached = null;
     try {
       storage.removeItem(storageKey);
@@ -324,9 +333,25 @@ function createRateClient({
   }
 
   function isFresh(entry, codes) {
-    const age = now() - entry.fetchedAt;
     const covered = codes.every((code) => entry.rates[code] !== undefined || entry.missing.includes(code));
-    return !entry.stale && covered && age >= 0 && age < refreshMs;
+    return !entry.stale && covered && isWithin(entry.fetchedAt, refreshMs);
+  }
+
+  function isPaused(codes) {
+    return codes.every((code) => failedAt.has(code) && isWithin(failedAt.get(code), retryMs));
+  }
+
+  function isWithin(time, limitMs) {
+    const age = now() - time;
+    return age >= 0 && age < limitMs;
+  }
+
+  function report(errors) {
+    try {
+      if (errors.length > 0) onErrors(errors);
+    } catch (error) {
+      console.error(error);
+    }
   }
 
   async function refresh(codes) {
@@ -334,8 +359,9 @@ function createRateClient({
     const allCodes = [...codes, ...Object.keys(cached?.rates ?? {})];
     try {
       const { errors, ...result } = await fetchBtcRates({ ...fetchOptions, codes: allCodes, sources, now });
-      if (errors.length > 0) onErrors(errors);
+      report(errors);
       if (result.stale) {
+        codes.forEach((code) => failedAt.set(code, now()));
         const saved = cached && present(cached, codes, "stale");
         if (saved && saved.updatedAt >= result.updatedAt) return saved;
         if (now() - result.updatedAt > keepMs) return null;
@@ -344,7 +370,8 @@ function createRateClient({
       return present(result, codes, result.stale ? "stale" : "live");
     } catch (error) {
       if (!(error instanceof BtcRateError)) throw error;
-      onErrors(error.errors);
+      report(error.errors);
+      codes.forEach((code) => failedAt.set(code, now()));
       return cached && present(cached, codes, "stale");
     }
   }
@@ -352,7 +379,7 @@ function createRateClient({
   return {
     /**
      * @param {string[]} codes
-     * @param {{force?: boolean}} [options] force: 保存した値が新しくても取り直す
+     * @param {{force?: boolean}} [options] force: 保存した値が新しくても、失敗した直後でも取り直す
      * @returns {Promise<{rates: Record<string, number>, missing: string[], updatedAt: number, source: object, status: 'live'|'cached'|'stale'}|null>}
      *   頼んだ通貨の keepMs 以内の値がどこからも得られなければ null
      */
@@ -360,6 +387,7 @@ function createRateClient({
       const wanted = normalizeCodes(codes);
       dropExpired();
       if (!force && cached && isFresh(cached, wanted)) return present(cached, wanted, "cached");
+      if (!force && isPaused(wanted)) return cached && present(cached, wanted, "stale");
 
       const key = [...wanted].sort().join(",");
       if (!inFlight.has(key)) inFlight.set(key, refresh(wanted).finally(() => inFlight.delete(key)));
