@@ -1,5 +1,7 @@
 /**
- * btc-rate 0.1.0: ビットコインの対法定通貨レートを、複数の取得元から優先順に取得する。
+ * btc-rate 0.2.0: ビットコインの対法定通貨レートを、複数の取得元から優先順に取得する。
+ *
+ * 非商用向け。取得元の規約による制限なので、使う前に README の「使う条件」を読むこと。
  *
  * - 平均はしない。優先順に1つずつ試し、最初に使えた取得元の値をそのまま返す。
  * - 1つの結果に複数の取得元の値を混ぜない。出典を1つに決められるようにするため。
@@ -13,12 +15,13 @@ const HOUR_MS = 60 * MINUTE_MS;
 
 /** 1つの取得元を待つ上限 */
 const DEFAULT_TIMEOUT_MS = 5_000;
-/** 取得元の時刻がこれより古い値は「古い」とみなし、次の取得元を試す */
-const DEFAULT_MAX_AGE_MS = HOUR_MS;
-/** 直近の値からこの割合を超えてずれたら、別の取得元で確かめる */
-const JUMP_LIMIT = 0.2;
-/** 2つの取得元の値がこの割合以内なら、一致したとみなす */
-const AGREE_LIMIT = 0.05;
+/**
+ * 取得元の時刻がこれより古い値は「古い」とみなし、次の取得元を試す。
+ * mempool.space の更新は、公開ソースの初期値だと1時間に1回なので、30分の余裕を持たせている。
+ */
+const DEFAULT_MAX_AGE_MS = 90 * MINUTE_MS;
+/** 古く見える2つの取得元の時刻がこの差以内なら、端末の時計のほうが進んでいるとみなす */
+const CLOCK_AGREE_MS = 10 * MINUTE_MS;
 
 /* ------------------------------------------------------------------ *
  * 取得元
@@ -27,12 +30,25 @@ const AGREE_LIMIT = 0.05;
  *   id            保存データに残す識別子
  *   name          画面に出す名前
  *   credit        出典表示 { text, url }
- *   commercialUse 'allowed'（可と明記）/ 'unknown'（記載なし）/ 'not-licensed'（商用ライセンスなし）
  *   supports(code)            その通貨を扱えるか
  *   fetch(codes, fetchJson)   { rates: { jpy: 値, … }, updatedAt: ミリ秒 } を返す
- *
- * commercialUse は 2026-12-22 に規約を読んだ結果。規約は変わるので、使う前に読み直すこと。
  * ------------------------------------------------------------------ */
+
+/** CoinGecko のキーなし公開 API。出典表示が必要。回数制限が厳しく、超えると 429 が返る */
+export function coingecko() {
+  return {
+    id: "coingecko",
+    name: "CoinGecko",
+    credit: { text: "Powered by CoinGecko API", url: "https://www.coingecko.com/en/api/" },
+    supports: () => true,
+    async fetch(codes, fetchJson) {
+      const query = `ids=bitcoin&vs_currencies=${codes.join(",")}&include_last_updated_at=true&precision=full`;
+      const body = await fetchJson(`https://api.coingecko.com/api/v3/simple/price?${query}`);
+      const { last_updated_at: updatedAt, ...rates } = body.bitcoin;
+      return { rates, updatedAt: updatedAt * 1000 };
+    },
+  };
+}
 
 const COINLORE_FIAT = new Set(
   ("aed afn all amd ang aoa ars aud awg azn bam bbd bdt bgn bhd bif bmd bnd bob brl bsd btn bwp byn bzd cad cdf chf clf clp " +
@@ -58,47 +74,40 @@ export function coinlore() {
     id: "coinlore",
     name: "CoinLore",
     credit: { text: "Data provided by CoinLore", url: "https://www.coinlore.com/" },
-    commercialUse: "allowed",
     supports: (code) => COINLORE_FIAT.has(code) || isCrypto(code),
     async fetch(codes, fetchJson) {
       const cryptos = codes.filter(isCrypto);
       const fiats = codes.filter((code) => !isCrypto(code));
       if (cryptos.length > 0 && !fiats.includes("usd")) fiats.push("usd");
 
-      const requests = [];
-      for (let i = 0; i < fiats.length; i += COINLORE_MAX_VS) {
-        const vs = fiats.slice(i, i + COINLORE_MAX_VS);
-        const ids = [COINLORE_BTC_ID];
-        if (vs.includes("usd")) ids.push(...cryptos.map((code) => COINLORE_CRYPTO_IDS[code]));
-        requests.push(fetchJson(`https://api.coinlore.net/api/v2/price/?ids=${ids.join(",")}&vs=${vs.join(",")}`));
-      }
-      const responses = await Promise.all(requests);
+      // 10通貨を超えたら、USD 建ての価格と為替の一覧から求める。何通貨でも問い合わせは2件で済む
+      const useTable = fiats.length > COINLORE_MAX_VS;
+      const ids = [COINLORE_BTC_ID, ...cryptos.map((code) => COINLORE_CRYPTO_IDS[code])];
+      const [{ data, meta }, table] = await Promise.all([
+        fetchJson(`https://api.coinlore.net/api/v2/price/?ids=${ids.join(",")}&vs=${useTable ? "usd" : fiats.join(",")}`),
+        useTable ? fetchJson("https://api.coinlore.net/api/v2/currencies/") : { data: [] },
+      ]);
 
+      // 値が欠けていれば計算結果が 0 や Infinity になり、readSource で除かれる
+      const { prices } = data[COINLORE_BTC_ID];
+      const btcUsd = toRate(prices.USD);
       const rates = {};
-      const usdPrices = {};
-      const times = [];
-      for (const { data, meta } of responses) {
-        times.push(Date.parse(meta.synced_at));
-        for (const [code, price] of Object.entries(data[COINLORE_BTC_ID].prices)) rates[code.toLowerCase()] = toRate(price);
-        for (const [id, coin] of Object.entries(data)) {
-          if (coin.prices.USD !== undefined) usdPrices[id] = toRate(coin.prices.USD);
-        }
-      }
-      for (const code of cryptos) rates[code] = usdPrices[COINLORE_BTC_ID] / usdPrices[COINLORE_CRYPTO_IDS[code]];
-      return { rates, updatedAt: Math.min(...times) };
+      for (const { code, rate_per_usd: perUsd } of table.data) rates[code.toLowerCase()] = btcUsd * toRate(perUsd);
+      for (const [code, price] of Object.entries(prices)) rates[code.toLowerCase()] = toRate(price);
+      for (const code of cryptos) rates[code] = btcUsd / toRate(data[COINLORE_CRYPTO_IDS[code]]?.prices.USD);
+      return { rates, updatedAt: Date.parse(meta.synced_at) };
     },
   };
 }
 
 const MEMPOOL_CURRENCIES = new Set(["usd", "eur", "gbp", "cad", "chf", "aud", "jpy"]);
 
-/** mempool.space。キー不要。商用利用の可否は規約に記載がない */
+/** mempool.space。キー不要。7通貨だけ */
 export function mempoolSpace() {
   return {
     id: "mempool",
     name: "mempool.space",
     credit: { text: "mempool.space", url: "https://mempool.space/" },
-    commercialUse: "unknown",
     supports: (code) => MEMPOOL_CURRENCIES.has(code),
     async fetch(codes, fetchJson) {
       const body = await fetchJson("https://mempool.space/api/v1/prices");
@@ -110,27 +119,9 @@ export function mempoolSpace() {
   };
 }
 
-const COINGECKO_PUBLIC_ENDPOINT = "https://api.coingecko.com/api/v3/simple/price";
-
-/**
- * CoinGecko。
- * 何も渡さなければキーなしの公開 API を使う。商用ライセンスは付かない。
- * 有料プランを使うときは、キーをブラウザに出さないよう自分のサーバー（Workers など）で中継し、
- * その URL を endpoint に渡して commercialUse を 'allowed' にする。
- */
-export function coingecko({ endpoint = COINGECKO_PUBLIC_ENDPOINT, commercialUse = "not-licensed" } = {}) {
-  return {
-    id: "coingecko",
-    name: "CoinGecko",
-    credit: { text: "Data provided by CoinGecko", url: "https://www.coingecko.com/en/api" },
-    commercialUse,
-    supports: () => true,
-    async fetch(codes, fetchJson) {
-      const query = `ids=bitcoin&vs_currencies=${codes.join(",")}&include_last_updated_at=true&precision=full`;
-      const { last_updated_at: updatedAt, ...rates } = (await fetchJson(`${endpoint}?${query}`)).bitcoin;
-      return { rates, updatedAt: updatedAt * 1000 };
-    },
-  };
+/** 既定の取得元。先頭ほど優先 */
+export function defaultSources() {
+  return [coingecko(), coinlore(), mempoolSpace()];
 }
 
 /* ------------------------------------------------------------------ *
@@ -151,8 +142,7 @@ export class BtcRateError extends Error {
  *
  * @param {object} options
  * @param {string[]} options.codes 通貨コード（例: ["jpy", "usd"]）
- * @param {object[]} options.sources 取得元。先頭ほど優先
- * @param {Record<string, number>|null} [options.reference] 直近のレート。急な変化を見つけるのに使う
+ * @param {object[]} [options.sources] 取得元。先頭ほど優先
  * @param {number} [options.timeoutMs]
  * @param {number} [options.maxAgeMs]
  * @param {typeof fetch} [options.fetch]
@@ -162,8 +152,7 @@ export class BtcRateError extends Error {
  */
 export async function fetchBtcRates({
   codes,
-  sources,
-  reference = null,
+  sources = defaultSources(),
   timeoutMs = DEFAULT_TIMEOUT_MS,
   maxAgeMs = DEFAULT_MAX_AGE_MS,
   fetch: fetchFn = (...args) => globalThis.fetch(...args),
@@ -171,9 +160,8 @@ export async function fetchBtcRates({
 }) {
   const wanted = normalizeCodes(codes);
   const errors = [];
-  const jumped = [];
   let bestPartial = null;
-  let newestStale = null;
+  const staleResults = [];
 
   for (const source of orderByCoverage(sources, wanted)) {
     let result;
@@ -186,16 +174,10 @@ export async function fetchBtcRates({
 
     if (now() - result.updatedAt > maxAgeMs) {
       errors.push({ source: source.id, message: "stale data" });
-      if (!newestStale || result.updatedAt > newestStale.updatedAt) newestStale = result;
-      continue;
-    }
-
-    if (reference && !isClose(result.rates, reference, JUMP_LIMIT)) {
-      // 本当に急変したのなら、別の取得元も近い値になるはず
-      const confirmed = jumped.find((other) => isClose(result.rates, other.rates, AGREE_LIMIT));
-      if (confirmed) return { ...confirmed, stale: false, errors };
-      errors.push({ source: source.id, message: "unconfirmed price jump" });
-      jumped.push(result);
+      // 別々の取得元が同じころに止まることは考えにくいので、時刻がそろえば端末の時計のずれとみなす
+      const twin = staleResults.find((other) => Math.abs(other.updatedAt - result.updatedAt) <= CLOCK_AGREE_MS);
+      if (twin) return { ...(twin.missing.length <= result.missing.length ? twin : result), stale: false, errors };
+      staleResults.push(result);
       continue;
     }
 
@@ -210,7 +192,10 @@ export async function fetchBtcRates({
   }
 
   if (bestPartial) return { ...bestPartial, stale: false, errors };
-  if (newestStale) return { ...newestStale, stale: true, errors };
+  if (staleResults.length > 0) {
+    const newest = staleResults.reduce((a, b) => (b.updatedAt > a.updatedAt ? b : a));
+    return { ...newest, stale: true, errors };
+  }
   throw new BtcRateError(errors);
 }
 
@@ -254,13 +239,6 @@ function toRate(value) {
   return typeof number === "number" && Number.isFinite(number) && number > 0 ? number : null;
 }
 
-/** 両方にある通貨がすべて limit 以内の差なら true。共通の通貨がなければ比べられないので true */
-function isClose(rates, others, limit) {
-  return Object.keys(rates)
-    .filter((code) => toRate(others[code]) !== null)
-    .every((code) => Math.abs(rates[code] / others[code] - 1) <= limit);
-}
-
 function normalizeCodes(codes) {
   const normalized = [...new Set(codes.map((code) => code.toLowerCase()))];
   if (normalized.length === 0) throw new TypeError("codes must not be empty");
@@ -274,26 +252,31 @@ function normalizeCodes(codes) {
 /**
  * 取得した値を保存し、新しいうちは使い回すクライアントを作る。
  *
- * @param {object} options
- * @param {object[]} options.sources 取得元。先頭ほど優先
+ * @param {object} [options]
+ * @param {object[]} [options.sources] 取得元。先頭ほど優先
  * @param {Storage|null} [options.storage] getItem / setItem / removeItem を持つもの。既定は localStorage
  * @param {string} [options.storageKey]
  * @param {number} [options.refreshMs] 取得してからこの時間は再取得しない
- * @param {number} [options.keepMs] 新しい値が得られないとき、この時間までの値なら古い値として返す
- * @param {(errors: object[]) => void} [options.onErrors] 失敗した取得元があったときに呼ぶ
+ * @param {number} [options.retryMs] 新しい値が得られなかったあと、この時間は再取得しない
+ * @param {number} [options.keepMs] 新しい値が得られないとき、この時間までの値なら古い値として返す。
+ *   CoinGecko の規約が保存データを24時間以内に更新するよう求めているので、既定より長くしない
+ * @param {(errors: object[]) => void} [options.onErrors] 失敗した取得元があったときに呼ぶ。ここで起きた例外は取得に影響しない
  * 残りの項目は fetchBtcRates と同じ。
  */
 export function createRateClient({
-  sources,
+  sources = defaultSources(),
   storage = defaultStorage(),
   storageKey = "btcRate",
   refreshMs = 10 * MINUTE_MS,
+  retryMs = MINUTE_MS,
   keepMs = 24 * HOUR_MS,
   onErrors = () => {},
   now = Date.now,
   ...fetchOptions
-}) {
+} = {}) {
   const inFlight = new Map();
+  /** 通貨ごとの、新しい値が得られなかった時刻。ページを開き直せばすぐ試せるように、保存はしない */
+  const failedAt = new Map();
   // 保存できない環境でも、ページを開いている間は使い回す
   let cached = load();
 
@@ -320,7 +303,9 @@ export function createRateClient({
   }
 
   function dropExpired() {
-    if (!cached || now() - cached.updatedAt <= keepMs) return;
+    // 端末の時計がずれていても使えるように、新しい値は取得した時刻から数える
+    const validFrom = cached?.stale ? cached.updatedAt : cached?.fetchedAt;
+    if (!cached || isWithin(validFrom, keepMs)) return;
     cached = null;
     try {
       storage.removeItem(storageKey);
@@ -329,11 +314,13 @@ export function createRateClient({
     }
   }
 
+  /** 頼まれた通貨だけを取り出す。1つもなければ null */
   function present(entry, codes, status) {
     const rates = {};
     for (const code of codes) {
       if (entry.rates[code] !== undefined) rates[code] = entry.rates[code];
     }
+    if (Object.keys(rates).length === 0) return null;
     return {
       rates,
       missing: codes.filter((code) => rates[code] === undefined),
@@ -344,41 +331,63 @@ export function createRateClient({
   }
 
   function isFresh(entry, codes) {
-    const age = now() - entry.fetchedAt;
     const covered = codes.every((code) => entry.rates[code] !== undefined || entry.missing.includes(code));
-    return !entry.stale && covered && age >= 0 && age < refreshMs;
+    return !entry.stale && covered && isWithin(entry.fetchedAt, refreshMs);
+  }
+
+  function isPaused(codes) {
+    return codes.every((code) => failedAt.has(code) && isWithin(failedAt.get(code), retryMs));
+  }
+
+  function isWithin(time, limitMs) {
+    const age = now() - time;
+    return age >= 0 && age < limitMs;
+  }
+
+  function report(errors) {
+    try {
+      if (errors.length > 0) onErrors(errors);
+    } catch (error) {
+      console.error(error);
+    }
   }
 
   async function refresh(codes) {
+    // 保存は1件だけなので、保存中の通貨もまとめて取り直す。別々の通貨を交互に頼まれても、毎回の再取得にならない
+    const allCodes = [...codes, ...Object.keys(cached?.rates ?? {})];
     try {
-      const { errors, ...result } = await fetchBtcRates({ ...fetchOptions, codes, sources, now, reference: cached?.rates });
-      if (errors.length > 0) onErrors(errors);
+      const { errors, ...result } = await fetchBtcRates({ ...fetchOptions, codes: allCodes, sources, now });
+      report(errors);
       if (result.stale) {
-        if (cached && cached.updatedAt >= result.updatedAt) return present(cached, codes, "stale");
+        codes.forEach((code) => failedAt.set(code, now()));
+        const saved = cached && present(cached, codes, "stale");
+        if (saved && saved.updatedAt >= result.updatedAt) return saved;
         if (now() - result.updatedAt > keepMs) return null;
       }
       save({ ...result, fetchedAt: now() });
       return present(result, codes, result.stale ? "stale" : "live");
     } catch (error) {
       if (!(error instanceof BtcRateError)) throw error;
-      onErrors(error.errors);
-      return cached ? present(cached, codes, "stale") : null;
+      report(error.errors);
+      codes.forEach((code) => failedAt.set(code, now()));
+      return cached && present(cached, codes, "stale");
     }
   }
 
   return {
     /**
      * @param {string[]} codes
-     * @param {{force?: boolean}} [options] force: 保存した値が新しくても取り直す
+     * @param {{force?: boolean}} [options] force: 保存した値が新しくても、失敗した直後でも取り直す
      * @returns {Promise<{rates: Record<string, number>, missing: string[], updatedAt: number, source: object, status: 'live'|'cached'|'stale'}|null>}
-     *   keepMs 以内の値がどこからも得られなければ null
+     *   頼んだ通貨の keepMs 以内の値がどこからも得られなければ null
      */
     async getRates(codes, { force = false } = {}) {
       const wanted = normalizeCodes(codes);
       dropExpired();
       if (!force && cached && isFresh(cached, wanted)) return present(cached, wanted, "cached");
+      if (!force && isPaused(wanted)) return cached && present(cached, wanted, "stale");
 
-      const key = wanted.toSorted().join(",");
+      const key = [...wanted].sort().join(",");
       if (!inFlight.has(key)) inFlight.set(key, refresh(wanted).finally(() => inFlight.delete(key)));
       return inFlight.get(key);
     },
