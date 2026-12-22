@@ -1,10 +1,10 @@
-# btc-rate
+# btc-fiat-rate
 
 ビットコインの円などのレートを、複数の取得元から優先順に取得する部品です。1ファイル、依存パッケージなし。利用者のブラウザから各APIを直接呼び、サーバーは要りません。Safari 15.4、Chrome 93、Firefox 92以降で使える書き方にしています。
 
 **非商用向けです。** 取得元のAPIの規約による制限なので、使う前に「使う条件」を読んでください。
 
-状態：試作（0.2.1）。このコード自体のライセンスは未設定です。
+状態：試作（0.3.0）。このコード自体のライセンスは未設定です。
 
 ## 考え方
 
@@ -25,7 +25,7 @@
 並びを変えたり減らしたりするときは、`sources` に配列で渡します。
 
 ```js
-import { coinlore, createRateClient, mempoolSpace } from "./btc-rate.js";
+import { coinlore, createRateClient, mempoolSpace } from "./btc-fiat-rate.js";
 
 const client = createRateClient({ sources: [coinlore(), mempoolSpace()] });
 ```
@@ -46,7 +46,7 @@ const client = createRateClient({ sources: [coinlore(), mempoolSpace()] });
 ## 使い方
 
 ```js
-import { createRateClient } from "./btc-rate.js";
+import { createRateClient } from "./btc-fiat-rate.js";
 
 const client = createRateClient();
 const result = await client.getRates(["jpy", "usd"]);
@@ -62,7 +62,7 @@ if (result) {
 
 自分で保存しているアプリは `fetchBtcRates({ codes })` を使います。取得と切り替えだけを行い、使える値がなければ `BtcRateError` を投げます。保存期間と、呼ぶ間隔はアプリ側で守ってください。
 
-`<script>` で読むサイトは `dist/btc-rate.global.js` を使うと `window.BtcRate` に同じ関数が入ります。
+`<script>` で読むサイトは `dist/btc-fiat-rate.global.js` を使うと `window.BtcFiatRate` に同じ関数が入ります。
 
 結果と取得元の型はJSDocで書いてあるので、エディタの補完と説明表示に出ます。
 

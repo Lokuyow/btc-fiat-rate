@@ -1,7 +1,5 @@
-// btc-rate.js から自動生成。直接編集しない（npm run build）
-window.BtcRate = (() => {
 /**
- * btc-rate 0.2.1: ビットコインの対法定通貨レートを、複数の取得元から優先順に取得する。
+ * btc-fiat-rate 0.3.0: ビットコインの対法定通貨レートを、複数の取得元から優先順に取得する。
  *
  * 非商用向け。取得元の規約による制限なので、使う前に README の「使う条件」を読むこと。
  *
@@ -55,7 +53,7 @@ const CLOCK_AGREE_MS = 10 * MINUTE_MS;
  * CoinGecko のキーなし公開 API。出典表示が必要。回数制限が厳しく、超えると 429 が返る
  * @returns {RateSource}
  */
-function coingecko() {
+export function coingecko() {
   return {
     id: "coingecko",
     name: "CoinGecko",
@@ -91,7 +89,7 @@ const COINLORE_MAX_VS = 10;
  * CoinLore。キー不要。出典リンクが必要
  * @returns {RateSource}
  */
-function coinlore() {
+export function coinlore() {
   const isCrypto = (code) => Object.hasOwn(COINLORE_CRYPTO_IDS, code);
   return {
     id: "coinlore",
@@ -129,7 +127,7 @@ const MEMPOOL_CURRENCIES = new Set(["usd", "eur", "gbp", "cad", "chf", "aud", "j
  * mempool.space。キー不要。7通貨だけ
  * @returns {RateSource}
  */
-function mempoolSpace() {
+export function mempoolSpace() {
   return {
     id: "mempool",
     name: "mempool.space",
@@ -149,7 +147,7 @@ function mempoolSpace() {
  * 既定の取得元。先頭ほど優先
  * @returns {RateSource[]}
  */
-function defaultSources() {
+export function defaultSources() {
   return [coingecko(), coinlore(), mempoolSpace()];
 }
 
@@ -158,7 +156,7 @@ function defaultSources() {
  * ------------------------------------------------------------------ */
 
 /** どの取得元からも使える値が得られなかったときのエラー。errors に取得元ごとの理由が入る */
-class BtcRateError extends Error {
+export class BtcRateError extends Error {
   /** @param {SourceError[]} errors */
   constructor(errors) {
     super(`BTC rate unavailable (${errors.map(({ source, message }) => `${source}: ${message}`).join("; ")})`);
@@ -180,7 +178,7 @@ class BtcRateError extends Error {
  * @returns {Promise<RateResult & {stale: boolean, errors: SourceError[]}>}
  *   stale は、古い値しか得られなかったとき true。errors は、使えなかった取得元とその理由。
  */
-async function fetchBtcRates({
+export async function fetchBtcRates({
   codes,
   sources = defaultSources(),
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -293,10 +291,10 @@ function normalizeCodes(codes) {
  * @param {(errors: SourceError[]) => void} [options.onErrors] 失敗した取得元があったときに呼ぶ。ここで起きた例外は取得に影響しない
  * 残りの項目は fetchBtcRates と同じ。
  */
-function createRateClient({
+export function createRateClient({
   sources = defaultSources(),
   storage = defaultStorage(),
-  storageKey = "btcRate",
+  storageKey = "btcFiatRate",
   refreshMs = 10 * MINUTE_MS,
   retryMs = MINUTE_MS,
   keepMs = 24 * HOUR_MS,
@@ -433,6 +431,3 @@ function defaultStorage() {
     return null;
   }
 }
-
-return { coingecko, coinlore, mempoolSpace, defaultSources, BtcRateError, fetchBtcRates, createRateClient };
-})();
