@@ -1,7 +1,7 @@
 // btc-fiat-rate.js から自動生成。直接編集しない（npm run build）
 window.BtcFiatRate = (() => {
 /**
- * btc-fiat-rate 0.3.0: ビットコインの対法定通貨レートを、複数の取得元から優先順に取得する。
+ * btc-fiat-rate 0.3.1: ビットコインの対法定通貨レートを、複数の取得元から優先順に取得する。
  *
  * @license MIT
  * Copyright (c) 2026 Lokuyow
@@ -96,7 +96,8 @@ const COINLORE_MAX_VS = 10;
  * @returns {RateSource}
  */
 function coinlore() {
-  const isCrypto = (code) => Object.hasOwn(COINLORE_CRYPTO_IDS, code);
+  // Object.hasOwn は Safari 15.3 以前などにない
+  const isCrypto = (code) => Object.prototype.hasOwnProperty.call(COINLORE_CRYPTO_IDS, code);
   return {
     id: "coinlore",
     name: "CoinLore",
