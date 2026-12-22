@@ -20,10 +20,14 @@
 | 2 | CoinLore | 法定通貨など約160種と暗号資産10種 | 多数の取引所の値から算出 |
 | 3 | mempool.space | 円、米ドル、ユーロ、ポンド、カナダドル、スイスフラン、豪ドル | 取引所の中央値。円はbitFlyerとKrakenの2社だけ |
 
+頼んだ通貨を全部は扱えない取得元は、並びにかかわらず最後に回します。
+
 並びを変えたり減らしたりするときは、`sources` に配列で渡します。
 
 ```js
-createRateClient({ sources: [coinlore(), mempoolSpace()] });
+import { coinlore, createRateClient, mempoolSpace } from "./btc-rate.js";
+
+const client = createRateClient({ sources: [coinlore(), mempoolSpace()] });
 ```
 
 ## 使う条件
@@ -73,7 +77,7 @@ if (result) {
 
 ## まだ確かめていないこと
 
-テストは作り物の応答で行っています。実際のブラウザから3つのAPIを呼ぶ確認は、まだです。
+テストは作り物の応答で行っています。実際のブラウザから3つのAPIを呼ぶ確認は、まだです。VPNなど、多くの人が同じIPを使う回線での動きも確かめていません。
 
 ## 開発
 
